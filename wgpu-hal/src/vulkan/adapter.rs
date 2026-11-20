@@ -687,6 +687,7 @@ impl PhysicalDeviceFeatures {
             | F::UNRESTRICTED_BYTES_PER_ROW;
 
         let mut dl_flags = Df::empty()
+            | Df::ARBITRARY_BINDING_VIEW_DIMENSIONS
             | Df::BASE_VERTEX
             | Df::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED
             | Df::COMPARISON_SAMPLERS
@@ -698,7 +699,6 @@ impl PhysicalDeviceFeatures {
             | Df::MSL2_1
             | Df::NONBLOCKING_QUERY_RESOLVE
             | Df::NON_POWER_OF_TWO_MIPMAPPED_TEXTURES
-            | Df::SHADER_F16_IN_F32
             | Df::UNRESTRICTED_EXTERNAL_TEXTURE_COPIES
             | Df::UNRESTRICTED_INDEX_BUFFER
             | Df::VERTEX_STORAGE
@@ -1379,6 +1379,11 @@ impl PhysicalDeviceProperties {
         // Optional `VK_KHR_swapchain_mutable_format`
         if self.supports_extension(khr::swapchain_mutable_format::NAME) {
             extensions.push(khr::swapchain_mutable_format::NAME);
+        }
+
+        // Optional `VK_KHR_incremental_present`
+        if self.supports_extension(khr::incremental_present::NAME) {
+            extensions.push(khr::incremental_present::NAME);
         }
 
         // Optional `VK_EXT_robustness2`
@@ -2369,6 +2374,17 @@ impl super::Instance {
                 super::Workarounds::FORCE_FILL_BUFFER_WITH_SIZE_GREATER_4096_ALIGNED_OFFSET_16,
                 phd_capabilities.properties.vendor_id == db::nvidia::VENDOR,
             );
+            workarounds.set(
+                super::Workarounds::POLYFILL_MESH_TASK_WORKGROUP_ZERO_INIT,
+                phd_capabilities.is_driver(vk::DriverId::AMD_PROPRIETARY),
+            );
+            // Matched by driver ID rather than vendor ID: Mesa's PanVK also reports Arm's
+            // vendor ID and is not affected.
+            workarounds.set(
+                super::Workarounds::DISABLE_TIMELINE_SEMAPHORES,
+                phd_capabilities.is_driver(vk::DriverId::ARM_PROPRIETARY)
+                    && arm_driver_leaks_timeline_semaphores(&info.driver_info),
+            );
         };
 
         if let Some(driver) = phd_capabilities.driver {
@@ -2428,15 +2444,6 @@ impl super::Instance {
             queue_family_properties,
         );
 
-        if phd_capabilities.is_driver(vk::DriverId::MESA_LLVMPIPE) {
-            // The `F16_IN_F32` instructions do not normally require native `F16` support, but on
-            // llvmpipe, they do.
-            downlevel_flags.set(
-                wgt::DownlevelFlags::SHADER_F16_IN_F32,
-                available_features.contains(wgt::Features::SHADER_F16),
-            );
-        }
-
         downlevel_flags.set(
             wgt::DownlevelFlags::TEXTURE_COMPRESSION,
             available_features.contains(wgt::Features::TEXTURE_COMPRESSION_BC)
@@ -2461,6 +2468,7 @@ impl super::Instance {
             // semaphores but crashes in `vkQueueSubmit` when wgpu uses them. It reports
             // `VK_DRIVER_ID_MESA_RADV` as its driver ID, so only the vendor ID identifies it.
             timeline_semaphores: phd_capabilities.properties.vendor_id != db::verisilicon::VENDOR
+                && !workarounds.contains(super::Workarounds::DISABLE_TIMELINE_SEMAPHORES)
                 && match phd_features.timeline_semaphore {
                     Some(features) => features.timeline_semaphore == vk::TRUE,
                     None => phd_features
@@ -2531,12 +2539,15 @@ impl super::Instance {
                 .map(|maintenance_5| maintenance_5.depth_stencil_swizzle_one_support == vk::TRUE)
                 .unwrap_or(false),
             ray_tracing_pipeline_group_data_size: alignments.ray_tracing_pipeline_group_data_size,
+            shader_binding_table_alignment: alignments.ray_tracing_pipeline_data_offset_alignment,
             store_op_none: phd_capabilities.device_api_version >= vk::API_VERSION_1_3
                 || (phd_capabilities.device_api_version >= vk::API_VERSION_1_2
                     && phd_capabilities.supports_extension(khr::dynamic_rendering::NAME))
                 || phd_capabilities.supports_extension(khr::load_store_op_none::NAME)
                 || phd_capabilities.supports_extension(ash::qcom::render_pass_store_ops::NAME)
                 || phd_capabilities.supports_extension(ext::load_store_op_none::NAME),
+            incremental_present: phd_capabilities
+                .supports_extension(khr::incremental_present::NAME),
         };
         let capabilities = crate::Capabilities {
             limits: phd_capabilities.to_wgpu_limits(),
@@ -2563,6 +2574,15 @@ impl super::Instance {
             downlevel_flags,
             private_caps,
             workarounds,
+        };
+
+        let available_features = if crate::auxil::supports_core_features_and_limits(
+            &capabilities.limits,
+            &capabilities.downlevel,
+        ) {
+            available_features | wgt::Features::CORE_FEATURES_AND_LIMITS
+        } else {
+            available_features
         };
 
         Some(crate::ExposedAdapter {
@@ -3235,6 +3255,18 @@ impl crate::Adapter for super::Adapter {
             Tfc::STORAGE_ATOMIC,
             features.intersects(vk::FormatFeatureFlags::STORAGE_IMAGE_ATOMIC),
         );
+        // Multi-planar images are created with `EXTENDED_USAGE`, so views of
+        // the planes are limited by the plane view formats, not by this format.
+        if format.is_multi_planar_format() && !flags.is_empty() {
+            let plane_caps = |aspect| unsafe {
+                self.texture_format_capabilities(format.aspect_specific_format(aspect).unwrap())
+            };
+            return (flags & (Tfc::COPY_SRC | Tfc::COPY_DST))
+                | (plane_caps(wgt::TextureAspect::Plane0)
+                    & plane_caps(wgt::TextureAspect::Plane1)
+                    & Tfc::VALID_FOR_MULTI_PLANAR);
+        }
+
         // Vulkan is very permissive about MSAA
         flags.set(Tfc::MULTISAMPLE_RESOLVE, !format.is_compressed());
 
@@ -3520,6 +3552,27 @@ fn is_intel_igpu_outdated_for_robustness2(capabilities: &PhysicalDevicePropertie
     is_outdated
 }
 
+/// Returns `true` if Arm's proprietary driver can leak memory on timeline semaphore signals.
+///
+/// Arm fixed this in `r46`. Rockchip's `g`-numbered drivers have the fix from `g24` at the latest.
+/// If `driver_info` does not start with `v1.r<N>p` or `v1.g<N>p`, this returns `true`.
+fn arm_driver_leaks_timeline_semaphores(driver_info: &str) -> bool {
+    let Some(release) = driver_info.strip_prefix("v1.") else {
+        return true;
+    };
+    let (fixed_in, rest) = if let Some(rest) = release.strip_prefix('r') {
+        (46, rest)
+    } else if let Some(rest) = release.strip_prefix('g') {
+        (24, rest)
+    } else {
+        return true;
+    };
+    match rest.split_once('p') {
+        Some((number, _)) => number.parse::<u32>().map_or(true, |n| n < fixed_in),
+        None => true,
+    }
+}
+
 /// Convert Vulkan component type to wgt::CooperativeScalarType.
 fn map_vk_component_type(ty: vk::ComponentTypeKHR) -> Option<wgt::CooperativeScalarType> {
     match ty {
@@ -3642,4 +3695,22 @@ fn query_cooperative_matrix_properties(
         result.len()
     );
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arm_driver_leaks_timeline_semaphores as leaks;
+
+    #[test]
+    fn arm_timeline_semaphore_driver_versions() {
+        assert!(leaks("v1.g18p0-01eac0.9e534f339477793d151cc7ab4c27f2c0"));
+        assert!(!leaks("v1.g24p0-00eac0.3c7aec95bbe4cb46ae6709632084ff89"));
+        assert!(leaks(
+            "v1.r44p0-wayland-drm-g310-dmaheap-aarch64-d877e132c-18"
+        ));
+        assert!(!leaks("v1.r46p0-01eac0"));
+        assert!(leaks("?"));
+        assert!(leaks("v1.x50p0"));
+        assert!(leaks("v1.r50"));
+    }
 }
