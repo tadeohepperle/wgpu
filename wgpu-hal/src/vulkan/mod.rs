@@ -220,7 +220,92 @@ pub struct Surface {
     inner: Box<dyn swapchain::Surface>,
 }
 
+/// Clockwise rotation of a surface relative to the presentation engine's natural
+/// orientation: the rotation part of a `VkSurfaceTransformFlagBitsKHR`.
+///
+/// See [`Surface::current_rotation`] and [`Surface::set_pre_rotation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SurfaceRotation {
+    Identity,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+}
+
+impl SurfaceRotation {
+    fn from_vk(transform: vk::SurfaceTransformFlagsKHR) -> Option<Self> {
+        match transform {
+            vk::SurfaceTransformFlagsKHR::IDENTITY => Some(Self::Identity),
+            vk::SurfaceTransformFlagsKHR::ROTATE_90 => Some(Self::Rotate90),
+            vk::SurfaceTransformFlagsKHR::ROTATE_180 => Some(Self::Rotate180),
+            vk::SurfaceTransformFlagsKHR::ROTATE_270 => Some(Self::Rotate270),
+            // Mirrored and `INHERIT` transforms are not representable.
+            _ => None,
+        }
+    }
+
+    fn to_vk(self) -> vk::SurfaceTransformFlagsKHR {
+        match self {
+            Self::Identity => vk::SurfaceTransformFlagsKHR::IDENTITY,
+            Self::Rotate90 => vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            Self::Rotate180 => vk::SurfaceTransformFlagsKHR::ROTATE_180,
+            Self::Rotate270 => vk::SurfaceTransformFlagsKHR::ROTATE_270,
+        }
+    }
+}
+
 impl Surface {
+    /// The surface's current rotation (`VkSurfaceCapabilitiesKHR::currentTransform`).
+    ///
+    /// On Android this is the display rotation: if it is not
+    /// [`SurfaceRotation::Identity`] and the swapchain is created with an
+    /// identity `preTransform` (the default), the compositor has to rotate every
+    /// frame, which is expensive or forces GPU composition. Pass the value to
+    /// [`Surface::set_pre_rotation`] to render pre-rotated instead.
+    ///
+    /// Returns `None` for non-native (e.g. DXGI) surfaces, on error, or for
+    /// mirrored transforms.
+    pub fn current_rotation(&self, adapter: &Adapter) -> Option<SurfaceRotation> {
+        let (current, _) = self.native()?.transforms(adapter.raw)?;
+        SurfaceRotation::from_vk(current)
+    }
+
+    /// Sets the `preTransform` for swapchains created by subsequent
+    /// [`configure`](crate::Surface::configure) calls (default:
+    /// [`SurfaceRotation::Identity`]).
+    ///
+    /// With a non-identity rotation the application is responsible for
+    /// rendering the content rotated clockwise by `rotation` and, for
+    /// [`SurfaceRotation::Rotate90`] / [`SurfaceRotation::Rotate270`], for
+    /// configuring the surface with width and height swapped (the size in the
+    /// presentation engine's natural orientation).
+    ///
+    /// Returns `false` and resets the pre-transform to identity if the surface
+    /// doesn't support `rotation` (or is not a native Vulkan surface, e.g. DXGI);
+    /// the application must then render unrotated.
+    pub fn set_pre_rotation(&self, adapter: &Adapter, rotation: SurfaceRotation) -> bool {
+        let Some(native) = self.native() else {
+            return false;
+        };
+        let transform = rotation.to_vk();
+        let supported = transform == vk::SurfaceTransformFlagsKHR::IDENTITY
+            || native
+                .transforms(adapter.raw)
+                .is_some_and(|(_, supported)| supported.contains(transform));
+        native.set_pre_transform(if supported {
+            transform
+        } else {
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        });
+        supported
+    }
+
+    fn native(&self) -> Option<&swapchain::NativeSurface> {
+        self.inner
+            .as_any()
+            .downcast_ref::<swapchain::NativeSurface>()
+    }
+
     /// Returns the raw Vulkan surface handle.
     ///
     /// Returns `None` if the surface is a DXGI surface.

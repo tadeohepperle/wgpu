@@ -1,7 +1,10 @@
 //! Vulkan Surface and Swapchain implementation using native Vulkan surfaces.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::any::Any;
+use core::{
+    any::Any,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use ash::{khr, vk};
 use parking_lot::{Mutex, MutexGuard};
@@ -23,6 +26,9 @@ pub(crate) struct NativeSurface {
     /// query; `None` for non-Win32 surfaces.
     #[cfg(windows)]
     hdr_source: Option<crate::auxil::dxgi::hdr::DxgiHdrSource>,
+    /// `VkSurfaceTransformFlagBitsKHR` used as `preTransform` for the next
+    /// swapchain, see [`crate::vulkan::Surface::set_pre_rotation`].
+    pre_transform: AtomicU32,
 }
 
 impl NativeSurface {
@@ -40,11 +46,35 @@ impl NativeSurface {
             instance: Arc::clone(&instance.shared),
             #[cfg(windows)]
             hdr_source: hwnd.map(|wh| crate::auxil::dxgi::hdr::DxgiHdrSource::new(wh.0)),
+            pre_transform: AtomicU32::new(vk::SurfaceTransformFlagsKHR::IDENTITY.as_raw()),
         }
     }
 
     pub fn as_raw(&self) -> vk::SurfaceKHR {
         self.raw
+    }
+
+    /// `(currentTransform, supportedTransforms)` of the surface.
+    pub fn transforms(
+        &self,
+        physical_device: vk::PhysicalDevice,
+    ) -> Option<(vk::SurfaceTransformFlagsKHR, vk::SurfaceTransformFlagsKHR)> {
+        let caps = unsafe {
+            self.functor
+                .get_physical_device_surface_capabilities(physical_device, self.raw)
+        };
+        match caps {
+            Ok(caps) => Some((caps.current_transform, caps.supported_transforms)),
+            Err(e) => {
+                log::error!("get_physical_device_surface_capabilities: {e}");
+                None
+            }
+        }
+    }
+
+    pub fn set_pre_transform(&self, transform: vk::SurfaceTransformFlagsKHR) {
+        self.pre_transform
+            .store(transform.as_raw(), Ordering::Relaxed);
     }
 }
 
@@ -221,7 +251,9 @@ impl Surface for NativeSurface {
             .image_array_layers(config.extent.depth_or_array_layers)
             .image_usage(conv::map_texture_usage(config.usage))
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(vk::SurfaceTransformFlagsKHR::IDENTITY)
+            .pre_transform(vk::SurfaceTransformFlagsKHR::from_raw(
+                self.pre_transform.load(Ordering::Relaxed),
+            ))
             .composite_alpha(conv::map_composite_alpha_mode(config.composite_alpha_mode))
             .present_mode(conv::map_present_mode(config.present_mode))
             .clipped(true)
